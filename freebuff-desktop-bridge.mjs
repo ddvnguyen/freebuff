@@ -58,6 +58,16 @@ const THREAD_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 // The one entry the bridge used to advertise; also what "no --model" means.
 const DEFAULT_MODEL_ID = "freebuff-desktop";
 const MODEL = ARGS.model && ARGS.model !== DEFAULT_MODEL_ID ? ARGS.model : "";
+// M-1197: a thread is reusable only by the conversation that created it. The
+// daemon passes FREEBUFF_DESKTOP_SCOPE, a hash of the conversation identity
+// (workspace, agent, runtime, account, initiator, surface + issue or chat id).
+// Runs with no scope fail closed: no cache reuse, never another card's thread.
+const SCOPE_ENV = (process.env.FREEBUFF_DESKTOP_SCOPE || "").trim();
+const SCOPE_PERSIST = SCOPE_ENV.length > 0;
+const SCOPE = SCOPE_PERSIST ? SCOPE_ENV : `ephemeral-${process.pid}-${Date.now()}`;
+const SCOPE_DIR_NAME = SCOPE.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 128) || "scope";
+const MODEL_KEY = MODEL || "_default";
+const REFUSED_RESUME_NOTE = "Previous session unavailable: the requested thread could not be resumed, so this is a fresh conversation. Re-read the issue and its comments before acting.";
 // M-563: natural-start flow. Every starter states the honest context (Multica,
 // repo, issue). {REPO} comes from the task env (FREEBUFF_REPO, else the task
 // directory name); {ISSUE} from FREEBUFF_ISSUE (e.g. M-563). Placeholders stay
@@ -178,6 +188,10 @@ mkdirSync(HOME_DIR, { recursive: true });
 const STATE = join(HOME_DIR, "bridge-state.json");
 let state = {};
 if (existsSync(STATE)) try { state = JSON.parse(readFileSync(STATE, "utf8")); } catch {}
+if (!state || typeof state !== "object") state = {};
+state.scopes = state.scopes && typeof state.scopes === "object" ? state.scopes : {};
+// Legacy `state.threads` / `state.thread_id` caches are ignored (they were
+// shared by every conversation using a model) and dropped by saveState().
 
 // The daemon sends the prompt on stdin as stream-json user messages
 // ({"type":"user","message":{"content":"..."|[{"type":"text","text":"..."}]}});
@@ -272,14 +286,33 @@ async function api(path, opts = {}) {
   return r.json();
 }
 
-// One reusable thread per model: a thread's model is fixed when it is created.
-// The default (no --model) keeps the original top-level thread_id.
-state.threads = state.threads || {};
-// Adopt only threads explicitly owned by this account's state or requested by
-// the daemon, and only while they are younger than the rotation window. A
-// project-wide idle-thread scan can cross task/project boundaries and would
-// re-adopt expired conversations, so missing or stale state always starts a
-// fresh thread.
+// M-1197: one reusable thread per (conversation scope, model). A thread's
+// model is fixed when it is created, and the default (no --model) uses the
+// "_default" bucket.
+function threadEntry(v) {
+  if (!v || typeof v !== "object") return null;
+  const id = typeof v.id === "string" ? v.id : "";
+  const created = Number(v.created);
+  if (!id || !Number.isFinite(created) || created <= 0) return null;
+  return { id, created };
+}
+function pruneScopes(scopes, now = Date.now()) {
+  const out = {};
+  for (const [scope, buckets] of Object.entries(scopes && typeof scopes === "object" ? scopes : {})) {
+    if (!buckets || typeof buckets !== "object") continue;
+    const kept = {};
+    for (const [model, raw] of Object.entries(buckets)) {
+      const e = threadEntry(raw);
+      if (!e || (now - e.created) >= THREAD_MAX_AGE_MS) continue;
+      kept[model] = e;
+    }
+    if (Object.keys(kept).length) out[scope] = kept;
+  }
+  return out;
+}
+// Adopt only a thread recorded for THIS conversation and model, and only while
+// it is open and younger than the rotation window. Other scopes' threads,
+// legacy per-model caches and project-wide idle-thread scans are never adopted.
 async function adopt(id) {
   try {
     const r = await api(`/api/thread/${id}`);
@@ -293,15 +326,40 @@ async function adopt(id) {
 let tinfo = null;
 let tid = null;
 let createdThread = false;
-for (const id of [ARGS.resume, MODEL ? state.threads[MODEL] : state.thread_id].filter(Boolean)) {
-  tinfo = await adopt(id);
-  if (tinfo) { tid = id; break; }
+let refusedResume = false;
+const bucket = SCOPE_PERSIST ? threadEntry(state.scopes?.[SCOPE]?.[MODEL_KEY]) : null;
+if (ARGS.resume) {
+  // A --resume is honoured only when it names this scope+model's own thread.
+  if (bucket && bucket.id === ARGS.resume) {
+    tinfo = await adopt(bucket.id);
+    if (tinfo) tid = bucket.id;
+    else refusedResume = true;
+  } else {
+    refusedResume = true;
+  }
+} else if (bucket) {
+  tinfo = await adopt(bucket.id);
+  if (tinfo) tid = bucket.id;
 }
 if (!tid) {
-  const body = { projectPath: HOME_DIR, ...(MODEL ? { harnessId: "codebuff", model: MODEL } : {}) };
+  // Every conversation gets its own project directory so task files written
+  // next to the thread do not spill into the account's shared state dir.
+  const projectPath = join(HOME_DIR, "scopes", SCOPE_DIR_NAME);
+  mkdirSync(projectPath, { recursive: true });
+  const body = { projectPath, ...(MODEL ? { harnessId: "codebuff", model: MODEL } : {}) };
   const r = await api("/api/threads", { method: "POST", body: JSON.stringify(body) });
   tid = r.id;
   createdThread = true;
+}
+if (refusedResume) prompt = `${prompt}\n\n${REFUSED_RESUME_NOTE}`;
+if (SCOPE_PERSIST) {
+  const current = threadEntry(state.scopes?.[SCOPE]?.[MODEL_KEY]);
+  if (!current || current.id !== tid) {
+    state.scopes[SCOPE] = state.scopes[SCOPE] || {};
+    state.scopes[SCOPE][MODEL_KEY] = { id: tid, created: Date.now() };
+  }
+  // Also prunes stale buckets and merges what concurrent runs wrote.
+  saveState();
 }
 // M-563: refusal is a hard stop, not a retry. The engine reports it in its
 // own fields — thread.lastTurnOutcome, attention/receipt outcome codes, or
@@ -385,12 +443,6 @@ if (createdThread) {
 } else if (isRefusalThread(tinfo)) {
   await hardStopRefusal("adopted-thread");
 }
-const known = MODEL ? state.threads[MODEL] : state.thread_id;
-if (known !== tid) {
-  if (MODEL) state.threads[MODEL] = tid; else state.thread_id = tid;
-  saveState();
-}
-
 async function threadState() { const r = await api(`/api/thread/${tid}`); return r.thread; }
 if (tinfo?.turnState === "running") {
   await api(`/api/thread/${tid}/stop`, { method: "POST", body: "{}" }).catch(() => {});
@@ -592,10 +644,33 @@ emit({ type: "result", result: finalText, is_error: false, session_id: tid, num_
 process.exit(0);
 
 function saveState(){
-  // Atomic: several runs may share this state dir, a torn write would strand
-  // a reusable thread id behind a JSON parse failure.
-  writeFileSync(STATE + ".tmp", JSON.stringify(state));
-  renameSync(STATE + ".tmp", STATE);
+  // Several runs share this state dir: re-read and merge just before writing,
+  // keeping the newer entry per (scope, model), then prune expired buckets. The
+  // temp file is pid-suffixed so concurrent savers never race on one scratch
+  // file, and rename keeps the final write atomic.
+  let disk = {};
+  try { disk = JSON.parse(readFileSync(STATE, "utf8")) || {}; } catch {}
+  const merged = {};
+  const merge = (source) => {
+    if (!source || typeof source !== "object") return;
+    for (const [scope, buckets] of Object.entries(source)) {
+      if (!buckets || typeof buckets !== "object") continue;
+      const target = merged[scope] || (merged[scope] = {});
+      for (const [model, raw] of Object.entries(buckets)) {
+        const e = threadEntry(raw);
+        if (!e) continue;
+        const prev = target[model];
+        if (!prev || e.created >= prev.created) target[model] = e;
+      }
+    }
+  };
+  merge(disk.scopes);
+  merge(state.scopes);
+  const next = { scopes: pruneScopes(merged) };
+  const tmp = `${STATE}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(next));
+  renameSync(tmp, STATE);
+  state.scopes = next.scopes;
 }
 function emit(o){ process.stdout.write(JSON.stringify(o) + "\n"); }
 function sleep(ms){ return new Promise(res=>setTimeout(res,ms)); }

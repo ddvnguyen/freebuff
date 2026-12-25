@@ -1,12 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const bridge = resolve(import.meta.dir, "freebuff-desktop-bridge.mjs");
 const scratchRoot = "/mnt/workspace/tmp";
 mkdirSync(scratchRoot, { recursive: true });
+const fakeBin = join(scratchRoot, `freebuff-bridge-test-bin-${process.pid}`);
+mkdirSync(fakeBin, { recursive: true });
+writeFileSync(join(fakeBin, "multica"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 const scratchDirs = [];
 const servers = [];
 
@@ -93,13 +96,18 @@ function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, thread
   }));
 }
 
-function runBridge({ url, stateDir, cwd, resume, prompt = "do the task", launchID, listModels = false, env = {} }) {
+function runBridge({ url, stateDir, cwd, resume, model, prompt = "do the task", launchID, listModels = false, env = {} }) {
   return new Promise((resolveRun, reject) => {
     const args = listModels ? [bridge, "--list-models", "--json"] : [bridge, "--output-format", "stream-json", "--input-format", "stream-json"];
     if (resume) args.push("--resume", resume);
+    if (model) args.push("--model", model);
+    const baseEnv = { ...process.env };
+    delete baseEnv.FREEBUFF_DESKTOP_SCOPE;
+    baseEnv.MULTICA_TOKEN = baseEnv.MULTICA_TOKEN || "test-multica-token";
+    baseEnv.PATH = `${fakeBin}:${baseEnv.PATH || ""}`;
     const child = spawn(process.execPath, args, {
       cwd,
-      env: { ...process.env, FREEBUFF_DESKTOP_URL: url, FREEBUFF_DESKTOP_STATE_DIR: stateDir, FREEBUFF_DESKTOP_POLL_MS: "150", FREEBUFF_IDLE_SECS: "1", ...(launchID ? { FREEBUFF_DESKTOP_LAUNCH_ID: launchID } : {}), ...env },
+      env: { ...baseEnv, FREEBUFF_DESKTOP_URL: url, FREEBUFF_DESKTOP_STATE_DIR: stateDir, FREEBUFF_DESKTOP_POLL_MS: "150", FREEBUFF_IDLE_SECS: "1", ...(launchID ? { FREEBUFF_DESKTOP_LAUNCH_ID: launchID } : {}), ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -138,33 +146,41 @@ test("expired resume rotates to a fresh thread with task context; valid resume k
     createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(), messages: [],
   });
 
-  const rotated = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, resume: "expired", env: { FREEBUFF_STARTER_SEED: "s1", FREEBUFF_IDLE_SECS: "1" } }));
+  const rotated = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, resume: "expired", env: { FREEBUFF_DESKTOP_SCOPE: "scope-rotate", FREEBUFF_STARTER_SEED: "s1", FREEBUFF_IDLE_SECS: "1" } }));
   expect(api.queueBodies.length).toBe(3);
   expect(api.queueBodies[0].mission).toBeUndefined();
   expect(api.queueBodies[0].text).toContain("Multica");
   expect(api.queueBodies[1].mission).toBeUndefined();
   expect(api.queueBodies[1].text).toContain("Context before I give the task");
   expect(api.queueBodies[2].mission).toEqual({ prompt: api.queueBodies[2].text, effort: 3 });
+  expect(api.queueBodies[2].text).toContain("Previous session unavailable");
   const firstPrompt = api.threads.get("new-1").lastPrompt;
   expect(firstPrompt).toContain("task-specific context");
   expect(firstPrompt).toContain("pre-authenticated as this agent for this task");
   expect(rotated.stdout).toContain('"session_id":"new-1"');
   expect(api.requests.some((request) => request.path === "/api/projects")).toBe(false);
+  expect(api.requests.some((request) => request.path === "/api/thread/expired")).toBe(false);
   expect(api.requests.some((request) => request.path === "/api/thread/new-1/message")).toBe(false);
+  const savedAfterRotate = JSON.parse(readFileSync(bridgeState, "utf8"));
+  expect(savedAfterRotate.thread_id).toBeUndefined();
+  expect(savedAfterRotate.threads).toBeUndefined();
+  expect(savedAfterRotate.scopes["scope-rotate"]._default.id).toBe("new-1");
 
   api.threads.set("recent", {
     id: "recent", status: "open", turnState: "idle",
     createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000 + 60_000).toISOString(), messages: [],
   });
+  writeFileSync(bridgeState, JSON.stringify({ scopes: { "scope-rotate": { _default: { id: "recent", created: Date.now() } } } }));
   const queueBefore = api.queueBodies.length;
-  const resumed = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, resume: "recent", prompt: "follow-up", env: { FREEBUFF_IDLE_SECS: "1" } }));
+  const resumed = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, resume: "recent", prompt: "follow-up", env: { FREEBUFF_DESKTOP_SCOPE: "scope-rotate", FREEBUFF_IDLE_SECS: "1" } }));
   expect(api.queueBodies.length).toBe(queueBefore + 1);
   expect(api.queueBodies[api.queueBodies.length - 1].mission).toBeUndefined();
   const secondPrompt = api.threads.get("recent").lastPrompt;
   expect(secondPrompt).not.toContain("task-specific context");
+  expect(secondPrompt).not.toContain("Previous session unavailable");
   expect(secondPrompt).toContain("pre-authenticated as this agent for this task");
   expect(resumed.stdout).toContain('"session_id":"recent"');
-  expect(readFileSync(bridgeState, "utf8")).toContain('"thread_id":"recent"');
+  expect(JSON.parse(readFileSync(bridgeState, "utf8")).scopes["scope-rotate"]._default.id).toBe("recent");
   expect(readFileSync(orchestratorState, "utf8")).toBe(updatedOrchestratorState);
 });
 
@@ -181,9 +197,9 @@ test("launch ID authenticates model discovery and task APIs, and a restarted bri
   expect(JSON.parse(catalog.stdout).models).toEqual([{ id: "model-a", name: "Model A", provider: "freebuff" }]);
   expect(api.requests.filter((request) => request.path === "/api/auth/status" || request.path === "/api/events").every((request) => request.launchID === "launch-one")).toBe(true);
 
-  expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, launchID: "launch-one", env: { FREEBUFF_IDLE_SECS: "1" } }));
+  expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, launchID: "launch-one", env: { FREEBUFF_DESKTOP_SCOPE: "scope-auth", FREEBUFF_IDLE_SECS: "1" } }));
   const beforeRestart = api.requests.length;
-  expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, launchID: "launch-two", prompt: "after restart", env: { FREEBUFF_IDLE_SECS: "1" } }));
+  expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, launchID: "launch-two", prompt: "after restart", env: { FREEBUFF_DESKTOP_SCOPE: "scope-auth", FREEBUFF_IDLE_SECS: "1" } }));
   const restartedRequests = api.requests.slice(beforeRestart);
   expect(restartedRequests.length).toBeGreaterThan(0);
   expect(restartedRequests.every((request) => request.launchID === "launch-two")).toBe(true);
@@ -203,12 +219,12 @@ test("account bridge caches stay isolated", async () => {
   mkdirSync(accountA, { recursive: true });
   mkdirSync(accountB, { recursive: true });
 
-  await runBridge({ url: api.url, stateDir: accountA, cwd });
-  await runBridge({ url: api.url, stateDir: accountB, cwd });
+  await runBridge({ url: api.url, stateDir: accountA, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "scope-account", FREEBUFF_IDLE_SECS: "1" } });
+  await runBridge({ url: api.url, stateDir: accountB, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "scope-account", FREEBUFF_IDLE_SECS: "1" } });
   const stateA = JSON.parse(readFileSync(join(accountA, "bridge-state.json"), "utf8"));
   const stateB = JSON.parse(readFileSync(join(accountB, "bridge-state.json"), "utf8"));
-  expect(stateA.thread_id).toBe("new-1");
-  expect(stateB.thread_id).toBe("new-2");
+  expect(stateA.scopes["scope-account"]._default.id).toBe("new-1");
+  expect(stateB.scopes["scope-account"]._default.id).toBe("new-2");
 });
 
 test("M-563: seeded starter pick is stable per seed and logged", async () => {
@@ -245,12 +261,13 @@ test("M-563: thread reuse cutoff is 2h — a 3h-old thread rotates", async () =>
   const cwd = join(dir, "task");
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(cwd, { recursive: true });
-  writeFileSync(join(stateDir, "bridge-state.json"), JSON.stringify({ thread_id: "old" }));
+  const staleCreated = Date.now() - 3 * 60 * 60 * 1000;
+  writeFileSync(join(stateDir, "bridge-state.json"), JSON.stringify({ scopes: { "scope-cut": { _default: { id: "old", created: staleCreated } } } }));
   api.threads.set("old", {
     id: "old", status: "open", turnState: "idle",
-    createdAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(), messages: [],
+    createdAt: new Date(staleCreated).toISOString(), messages: [],
   });
-  const r = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, resume: "old", env: { FREEBUFF_IDLE_SECS: "1" } }));
+  const r = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, resume: "old", env: { FREEBUFF_DESKTOP_SCOPE: "scope-cut", FREEBUFF_IDLE_SECS: "1" } }));
   expect(r.stdout).toContain('"session_id":"new-1"');
   expect(api.queueBodies.length).toBe(3);
 });
@@ -279,7 +296,8 @@ test("M-563: refusal hard-stops with exit 3 and never posts the task", async () 
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(cwd, { recursive: true });
   api.threads.set("refused", { id: "refused", status: "open", turnState: "idle", createdAt: new Date().toISOString(), messages: [] });
-  const r = await runBridge({ url: api.url, stateDir, cwd, resume: "refused", env: { FREEBUFF_IDLE_SECS: "60" } });
+  writeFileSync(join(stateDir, "bridge-state.json"), JSON.stringify({ scopes: { "scope-refused": { _default: { id: "refused", created: Date.now() } } } }));
+  const r = await runBridge({ url: api.url, stateDir, cwd, resume: "refused", env: { FREEBUFF_DESKTOP_SCOPE: "scope-refused", FREEBUFF_IDLE_SECS: "60" } });
   expect(r.code).toBe(3);
   expect(r.stdout).toContain("prompt_policy_refused");
   expect(r.stderr).toContain("HARD STOP");
@@ -355,4 +373,147 @@ test("M-563: starter names real repo via FREEBUFF_REPO and issue via FREEBUFF_IS
   expect(api.queueBodies[0].text).toContain("M-563");
   expect(api.queueBodies[0].text).not.toContain("{REPO}");
   expect(api.queueBodies[0].text).not.toContain("{ISSUE}");
+});
+
+test("M-1197: two conversations on one model get separate threads and project dirs; no cross-adoption", async () => {
+  const api = await fixtureServer();
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-scopes-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+
+  const first = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, model: "model-a", prompt: "task for issue A", env: { FREEBUFF_DESKTOP_SCOPE: "scope-a", FREEBUFF_IDLE_SECS: "1" } }));
+  const second = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, model: "model-a", prompt: "task for issue B", env: { FREEBUFF_DESKTOP_SCOPE: "scope-b", FREEBUFF_IDLE_SECS: "1" } }));
+
+  expect(first.stdout).toContain('"session_id":"new-1"');
+  expect(second.stdout).toContain('"session_id":"new-2"');
+  const createBodies = api.requests.filter((r) => r.method === "POST" && r.path === "/api/threads").map((r) => JSON.parse(r.body));
+  expect(createBodies.length).toBe(2);
+  expect(createBodies[0].projectPath).toBe(join(stateDir, "scopes", "scope-a"));
+  expect(createBodies[1].projectPath).toBe(join(stateDir, "scopes", "scope-b"));
+  expect(createBodies[0].model).toBe("model-a");
+  expect(existsSync(join(stateDir, "scopes", "scope-a"))).toBe(true);
+  expect(existsSync(join(stateDir, "scopes", "scope-b"))).toBe(true);
+  expect(api.threads.get("new-1").lastPrompt).toContain("task for issue A");
+  expect(api.threads.get("new-1").lastPrompt).not.toContain("task for issue B");
+  expect(api.threads.get("new-2").lastPrompt).toContain("task for issue B");
+  expect(api.threads.get("new-2").lastPrompt).not.toContain("task for issue A");
+  expect(api.requests.some((request) => request.path === "/api/projects")).toBe(false);
+  const saved = JSON.parse(readFileSync(join(stateDir, "bridge-state.json"), "utf8"));
+  expect(saved.scopes["scope-a"]["model-a"].id).toBe("new-1");
+  expect(saved.scopes["scope-b"]["model-a"].id).toBe("new-2");
+});
+
+test("M-1197: a conversation reuses its own thread; a --resume naming another scope's thread is refused", async () => {
+  const api = await fixtureServer();
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-reuse-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+
+  expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, prompt: "issue A first", env: { FREEBUFF_DESKTOP_SCOPE: "scope-a", FREEBUFF_IDLE_SECS: "1" } }));
+  expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, prompt: "issue A follow-up", env: { FREEBUFF_DESKTOP_SCOPE: "scope-a", FREEBUFF_IDLE_SECS: "1" } }));
+  expect(api.requests.filter((r) => r.method === "POST" && r.path === "/api/threads").length).toBe(1);
+  expect(api.queueBodies.length).toBe(4);
+  expect(api.threads.get("new-1").lastPrompt).toContain("issue A follow-up");
+
+  const beforeThread = api.threads.get("new-1");
+  const prior = { stopped: beforeThread.stopped, paused: beforeThread.paused, lastPrompt: beforeThread.lastPrompt };
+  const before = api.requests.length;
+  const other = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, resume: "new-1", prompt: "issue B", env: { FREEBUFF_DESKTOP_SCOPE: "scope-b", FREEBUFF_IDLE_SECS: "1" } }));
+  expect(other.stdout).toContain('"session_id":"new-2"');
+  expect(api.requests.filter((r) => r.method === "POST" && r.path === "/api/threads").length).toBe(2);
+  expect(api.requests.slice(before).some((r) => r.path === "/api/thread/new-1")).toBe(false);
+  expect(beforeThread.lastPrompt).toBe(prior.lastPrompt);
+  expect(beforeThread.lastPrompt).not.toContain("issue B");
+  expect(beforeThread.stopped).toBe(prior.stopped);
+  expect(beforeThread.paused).toBe(prior.paused);
+  const mission = api.queueBodies[api.queueBodies.length - 1].mission;
+  expect(mission.prompt).toContain("Previous session unavailable");
+  expect(mission.prompt).toContain("issue B");
+  const saved = JSON.parse(readFileSync(join(stateDir, "bridge-state.json"), "utf8"));
+  expect(saved.scopes["scope-a"]._default.id).toBe("new-1");
+  expect(saved.scopes["scope-b"]._default.id).toBe("new-2");
+});
+
+test("M-1197: legacy state and unknown --resume are never adopted", async () => {
+  const api = await fixtureServer();
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-legacy-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const bridgeState = join(stateDir, "bridge-state.json");
+  writeFileSync(bridgeState, JSON.stringify({ thread_id: "legacy", threads: { "model-a": "legacy-model" } }));
+  for (const id of ["legacy", "legacy-model"]) {
+    api.threads.set(id, { id, status: "open", turnState: "idle", createdAt: new Date().toISOString(), messages: [] });
+  }
+
+  const r = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, resume: "legacy", prompt: "fresh issue work", env: { FREEBUFF_DESKTOP_SCOPE: "scope-legacy", FREEBUFF_IDLE_SECS: "1" } }));
+  expect(r.stdout).toContain('"session_id":"new-1"');
+  expect(api.requests.some((request) => request.path === "/api/thread/legacy" || request.path === "/api/thread/legacy-model")).toBe(false);
+  expect(api.queueBodies[api.queueBodies.length - 1].mission.prompt).toContain("Previous session unavailable");
+  expect(api.threads.get("legacy").lastPrompt).toBeUndefined();
+  const saved = JSON.parse(readFileSync(bridgeState, "utf8"));
+  expect(saved.thread_id).toBeUndefined();
+  expect(saved.threads).toBeUndefined();
+  expect(saved.scopes["scope-legacy"]._default.id).toBe("new-1");
+});
+
+test("M-1197: missing FREEBUFF_DESKTOP_SCOPE fails closed (no reuse across runs)", async () => {
+  const api = await fixtureServer();
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-noscope-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+
+  const one = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, prompt: "first", env: { FREEBUFF_DESKTOP_SCOPE: "", FREEBUFF_IDLE_SECS: "1" } }));
+  const two = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, prompt: "second", env: { FREEBUFF_DESKTOP_SCOPE: "", FREEBUFF_IDLE_SECS: "1" } }));
+  expect(one.stdout).toContain('"session_id":"new-1"');
+  expect(two.stdout).toContain('"session_id":"new-2"');
+  expect(api.requests.filter((r) => r.method === "POST" && r.path === "/api/threads").length).toBe(2);
+  expect(existsSync(join(stateDir, "bridge-state.json"))).toBe(false);
+});
+
+test("M-1197: state save merges concurrent writes, prunes stale buckets, drop legacy keys", async () => {
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-merge-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const bridgeState = join(stateDir, "bridge-state.json");
+  const staleCreated = Date.now() - 3 * 60 * 60 * 1000;
+  writeFileSync(bridgeState, JSON.stringify({
+    thread_id: "legacy",
+    threads: { "model-a": "legacy-model" },
+    scopes: { "scope-stale": { _default: { id: "old", created: staleCreated } } },
+  }));
+  const api = await fixtureServer({ onRequest: ({ method, path }) => {
+    if (method === "POST" && path === "/api/threads") {
+      writeFileSync(bridgeState, JSON.stringify({
+        thread_id: "legacy-other",
+        scopes: {
+          "scope-stale": { _default: { id: "old", created: staleCreated } },
+          "scope-other": { _default: { id: "other", created: Date.now() } },
+        },
+      }));
+    }
+  } });
+
+  expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, prompt: "merge me", env: { FREEBUFF_DESKTOP_SCOPE: "scope-new", FREEBUFF_IDLE_SECS: "1" } }));
+  const saved = JSON.parse(readFileSync(bridgeState, "utf8"));
+  expect(saved.scopes["scope-new"]._default.id).toBe("new-1");
+  expect(saved.scopes["scope-other"]._default.id).toBe("other");
+  expect(saved.scopes["scope-stale"]).toBeUndefined();
+  expect(saved.thread_id).toBeUndefined();
+  expect(saved.threads).toBeUndefined();
+  expect(readdirSync(stateDir).filter((name) => name.includes(".tmp"))).toEqual([]);
 });
