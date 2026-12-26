@@ -18,7 +18,7 @@ afterEach(() => {
   for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, threadFields = {}, pollScript = null, echoUserText = false, slotTaken = false, projectsFail = false } = {}) {
+function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, threadFields = {}, pollScript = null, echoUserText = false, slotTaken = false, eventsCutShort = false, projectsThreads = null } = {}) {
   const requests = [];
   const threads = new Map();
   const queueBodies = [];
@@ -43,16 +43,23 @@ function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, thread
     if (req.method === "GET" && url.pathname === "/api/auth/status") return json({ authed: true });
     if (req.method === "GET" && url.pathname === "/api/events") {
       res.writeHead(200, { "content-type": "text/event-stream" });
-      return res.end(`data: ${JSON.stringify({ type: "state", snapshot: { freebuff: { models: [{ id: "model-a", displayName: "Model A" }] } } })}\n\n`);
+      const frame = (ev) => `data: ${JSON.stringify(ev)}\n\n`;
+      let out = frame({ type: "state", snapshot: { freebuff: { models: [{ id: "model-a", displayName: "Model A" }] } } });
+      for (const t of threads.values()) {
+        out += frame({
+          type: "thread",
+          threadId: t.id,
+          thread: { id: t.id, status: t.status || "open", turnState: t.turnState || "idle", willContinue: !!t.willContinue },
+        });
+      }
+      if (!eventsCutShort) out += frame({ type: "appearance", appearance: { selectedPreset: "dark" } });
+      return res.end(out);
     }
     if (req.method === "GET" && url.pathname === "/api/projects") {
-      if (projectsFail) return json({ error: "projects unavailable" }, 503);
-      return json({
-        projects: [{
-          id: "project",
-          threads: [...threads.values()].map((t) => ({ id: t.id, turnState: t.turnState || "idle", status: t.status || "open" })),
-        }],
-      });
+      const list = projectsThreads !== null
+        ? projectsThreads
+        : [...threads.values()].map((t) => ({ id: t.id, turnState: t.turnState || "idle", status: t.status || "open" }));
+      return json({ projects: [{ id: "project", threads: list }] });
     }
     if (req.method === "GET" && url.pathname.startsWith("/api/thread/")) {
       const id = decodeURIComponent(url.pathname.slice("/api/thread/".length));
@@ -581,28 +588,28 @@ test("M-1197: slot-taken with running holder does NOT take the slot and fails", 
   expect(r.code).not.toBe(0);
 });
 
-test("M-1197: slot-taken with a running thread absent from the state file does NOT take the slot", async () => {
-  const api = await fixtureServer({ slotTaken: true });
-  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-live-running-"));
+test("M-1197: running thread in the replay but absent from /api/projects does NOT take the slot", async () => {
+  const api = await fixtureServer({ slotTaken: true, projectsThreads: [] });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-replay-running-"));
   scratchDirs.push(dir);
   const stateDir = join(dir, "account-state");
   const cwd = join(dir, "task");
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(cwd, { recursive: true });
-  // Running holder exists only on the desktop (/api/projects), never in the
-  // bridge state file — e.g. a concurrent run, the Desktop lane or a UI tab.
+  // The holder is running in the /api/events replay, but /api/projects omits it
+  // (like a resumed/long thread whose project fell off the 8 recents).
   const holderRes = await (await fetch(api.url + "/api/threads", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
   api.threads.get(holderRes.id).turnState = "running";
 
   const r = await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "test-scope", FREEBUFF_IDLE_SECS: "1", FREEBUFF_DESKTOP_RESEND_MIN_MS: "10", FREEBUFF_DESKTOP_RESEND_MAX_MS: "10" } });
   expect(api.takeSlotCalls.length).toBe(0);
-  expect(api.requests.some((request) => request.path === "/api/projects")).toBe(true);
+  expect(api.requests.some((request) => request.path === "/api/events")).toBe(true);
   expect(r.code).not.toBe(0);
 });
 
-test("M-1197: slot-taken when /api/projects fails does NOT take the slot", async () => {
-  const api = await fixtureServer({ slotTaken: true, projectsFail: true });
-  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-projects-fail-"));
+test("M-1197: replay stream closing before appearance does NOT take the slot", async () => {
+  const api = await fixtureServer({ slotTaken: true, eventsCutShort: true });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-cut-short-"));
   scratchDirs.push(dir);
   const stateDir = join(dir, "account-state");
   const cwd = join(dir, "task");
@@ -611,6 +618,25 @@ test("M-1197: slot-taken when /api/projects fails does NOT take the slot", async
 
   const r = await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "test-scope", FREEBUFF_IDLE_SECS: "1", FREEBUFF_DESKTOP_RESEND_MIN_MS: "10", FREEBUFF_DESKTOP_RESEND_MAX_MS: "10" } });
   expect(api.takeSlotCalls.length).toBe(0);
-  expect(api.requests.some((request) => request.path === "/api/projects")).toBe(true);
+  expect(api.requests.some((request) => request.path === "/api/events")).toBe(true);
   expect(r.code).not.toBe(0);
+});
+
+test("M-1197: slot-taken with all threads idle in the replay takes the slot", async () => {
+  const api = await fixtureServer({ slotTaken: true });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-all-idle-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  // Another scope's idle thread holds the slot; the replay ends with appearance.
+  const holderRes = await (await fetch(api.url + "/api/threads", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
+  api.threads.get(holderRes.id).turnState = "idle";
+
+  const r = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "scope-slot", FREEBUFF_IDLE_SECS: "1", FREEBUFF_DESKTOP_RESEND_MIN_MS: "10", FREEBUFF_DESKTOP_RESEND_MAX_MS: "10" } }));
+  expect(r.code).toBe(0);
+  expect(api.takeSlotCalls.length).toBe(1);
+  expect(api.requests.some((request) => request.path === "/api/events")).toBe(true);
+  expect(api.queueBodies.length).toBe(3);
 });

@@ -342,16 +342,38 @@ function isSlotTakenError(err) {
   const low = String(err || "").toLowerCase();
   return /slot-taken|in use in another tab|session slot unavailable/.test(low);
 }
-// Ask the desktop for every project's threads (live, not the startup state
-// file): it sees concurrent runs, the Desktop lane and UI tabs. A failed read
-// is unknown, so it never takes over.
+// Ask the desktop's /api/events replay which threads are running: it covers
+// every loaded project (unlike /api/projects, which lists only the 8 most
+// recent projects, so a long-running or resumed thread drops off and reads
+// idle). The replay ends with an "appearance" event; a stream that ends before
+// it, or any failed read, is unknown and never takes over.
 async function otherThreadsRunning() {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 5000);
   try {
-    const r = await api("/api/projects");
-    return (r.projects || []).some((p) =>
-      (p.threads || []).some((t) => t.id !== tid && t.turnState === "running"));
+    const r = await fetch(FB_URL + "/api/events", { headers: { ...LAUNCH_HEADERS, accept: "text/event-stream" }, signal: ac.signal });
+    if (!r.ok) return true;
+    const dec = new TextDecoder();
+    let buf = "";
+    for await (const chunk of r.body) {
+      buf += dec.decode(chunk, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        if (!line.startsWith("data: ")) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.type === "appearance") return false; // end of replay
+        if (ev.type === "thread" && ev.threadId !== tid &&
+            (ev.thread?.turnState === "running" || ev.thread?.willContinue)) return true;
+      }
+    }
+    return true; // replay cut short: unknown, never take over
   } catch {
     return true;
+  } finally {
+    clearTimeout(timer);
+    ac.abort();
   }
 }
 async function takeSlotIfSafe() {
