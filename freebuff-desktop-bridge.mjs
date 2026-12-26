@@ -448,14 +448,19 @@ function refusalInParts(parts) {
       textOf(p.errorMessage).includes(REFUSAL) || textOf(p.message).includes(REFUSAL);
   });
 }
-function isRefusalSnapshot(r) {
-  if (isRefusalThread(r?.thread)) return true;
-  for (const m of r?.messages || []) {
+// M-1205: the scan window starts at the baseline. Messages already in the
+// thread when the bridge first read it are stale history: a reused thread
+// keeps its earlier turns' parts, and scanning them would hard-stop the
+// next run on a refusal the current turn never made. baseTotal is that
+// baseline count; turnEnded gates the thread-level check, so a previous
+// turn's stale lastTurnOutcome cannot stop a resumed run mid-poll (the
+// final read, once the turn has ended, still sees it).
+let baseTotal = 0;
+function isRefusalSnapshot(r, turnEnded = true) {
+  if (turnEnded && isRefusalThread(r?.thread)) return true;
+  for (const m of (r?.messages || []).slice(baseTotal)) {
     if (m?.role === "user") continue;
     if (refusalInParts(m?.parts)) return true;
-  }
-  for (const it of r?.items || []) {
-    if (textOf(it?.outcome).includes(REFUSAL) || textOf(it?.error).includes(REFUSAL)) return true;
   }
   return false;
 }
@@ -577,6 +582,7 @@ let seenParts = [];
 let baseSnapshot = null;
  try {
   baseSnapshot = await api(`/api/thread/${tid}`);
+  baseTotal = (baseSnapshot.messages || []).length;
   if (isRefusalSnapshot(baseSnapshot)) await hardStopRefusal("resumed-thread");
   const baseMsgs = baseSnapshot.messages || [];
    seenCount = baseMsgs.filter((m) => m.role === "assistant").length;
@@ -668,7 +674,7 @@ for (let i = 0; i < MAX_POLLS; i++) {
     await sleep(POLL_MS);
     continue;
   }
-  if (isRefusalSnapshot(r)) await hardStopRefusal("poll");
+  if (isRefusalSnapshot(r, false)) await hardStopRefusal("poll");
   pump(r.messages || []);
   const t = r.thread || {};
   const queued = Number(t.pendingWorkCount) || 0;
