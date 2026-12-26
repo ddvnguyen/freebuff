@@ -342,26 +342,17 @@ function isSlotTakenError(err) {
   const low = String(err || "").toLowerCase();
   return /slot-taken|in use in another tab|session slot unavailable/.test(low);
 }
-function collectOtherThreadIds() {
-  const out = new Set();
-  const scopes = (state && state.scopes && typeof state.scopes === "object") ? state.scopes : {};
-  for (const buckets of Object.values(scopes)) {
-    if (!buckets || typeof buckets !== "object") continue;
-    for (const raw of Object.values(buckets)) {
-      const e = threadEntry(raw);
-      if (e && e.id && e.id !== tid) out.add(e.id);
-    }
-  }
-  return [...out];
-}
+// Ask the desktop for every project's threads (live, not the startup state
+// file): it sees concurrent runs, the Desktop lane and UI tabs. A failed read
+// is unknown, so it never takes over.
 async function otherThreadsRunning() {
-  for (const id of collectOtherThreadIds()) {
-    try {
-      const r = await api(`/api/thread/${id}`);
-      if (r && r.thread && r.thread.turnState === "running") return true;
-    } catch {}
+  try {
+    const r = await api("/api/projects");
+    return (r.projects || []).some((p) =>
+      (p.threads || []).some((t) => t.id !== tid && t.turnState === "running"));
+  } catch {
+    return true;
   }
-  return false;
 }
 async function takeSlotIfSafe() {
   if (await otherThreadsRunning()) return false;

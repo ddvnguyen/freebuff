@@ -18,7 +18,7 @@ afterEach(() => {
   for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, threadFields = {}, pollScript = null, echoUserText = false, slotTaken = false } = {}) {
+function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, threadFields = {}, pollScript = null, echoUserText = false, slotTaken = false, projectsFail = false } = {}) {
   const requests = [];
   const threads = new Map();
   const queueBodies = [];
@@ -44,6 +44,15 @@ function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, thread
     if (req.method === "GET" && url.pathname === "/api/events") {
       res.writeHead(200, { "content-type": "text/event-stream" });
       return res.end(`data: ${JSON.stringify({ type: "state", snapshot: { freebuff: { models: [{ id: "model-a", displayName: "Model A" }] } } })}\n\n`);
+    }
+    if (req.method === "GET" && url.pathname === "/api/projects") {
+      if (projectsFail) return json({ error: "projects unavailable" }, 503);
+      return json({
+        projects: [{
+          id: "project",
+          threads: [...threads.values()].map((t) => ({ id: t.id, turnState: t.turnState || "idle", status: t.status || "open" })),
+        }],
+      });
     }
     if (req.method === "GET" && url.pathname.startsWith("/api/thread/")) {
       const id = decodeURIComponent(url.pathname.slice("/api/thread/".length));
@@ -570,5 +579,39 @@ test("M-1197: slot-taken with running holder does NOT take the slot and fails", 
   // take-slot should NOT have been called
   expect(api.takeSlotCalls.length).toBe(0);
   // Bridge should fail (non-zero exit) since slot couldn't be taken
+  expect(r.code).not.toBe(0);
+});
+
+test("M-1197: slot-taken with a running thread absent from the state file does NOT take the slot", async () => {
+  const api = await fixtureServer({ slotTaken: true });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-live-running-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  // Running holder exists only on the desktop (/api/projects), never in the
+  // bridge state file — e.g. a concurrent run, the Desktop lane or a UI tab.
+  const holderRes = await (await fetch(api.url + "/api/threads", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
+  api.threads.get(holderRes.id).turnState = "running";
+
+  const r = await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "test-scope", FREEBUFF_IDLE_SECS: "1", FREEBUFF_DESKTOP_RESEND_MIN_MS: "10", FREEBUFF_DESKTOP_RESEND_MAX_MS: "10" } });
+  expect(api.takeSlotCalls.length).toBe(0);
+  expect(api.requests.some((request) => request.path === "/api/projects")).toBe(true);
+  expect(r.code).not.toBe(0);
+});
+
+test("M-1197: slot-taken when /api/projects fails does NOT take the slot", async () => {
+  const api = await fixtureServer({ slotTaken: true, projectsFail: true });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-projects-fail-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+
+  const r = await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "test-scope", FREEBUFF_IDLE_SECS: "1", FREEBUFF_DESKTOP_RESEND_MIN_MS: "10", FREEBUFF_DESKTOP_RESEND_MAX_MS: "10" } });
+  expect(api.takeSlotCalls.length).toBe(0);
+  expect(api.requests.some((request) => request.path === "/api/projects")).toBe(true);
   expect(r.code).not.toBe(0);
 });
