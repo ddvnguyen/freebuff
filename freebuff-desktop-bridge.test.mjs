@@ -370,6 +370,32 @@ test("M-563: task text mentioning prompt_policy_refused is not a refusal", async
   expect(api.queueBodies[2].text).toContain("prompt_policy_refused");
 });
 
+test("M-1205: stale refusal in a reused thread does not fail the next turn", async () => {
+  const api = await fixtureServer();
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-stale-refusal-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  // M-1197 port: the thread already holds a refused turn's error part. The
+  // scan window starts at the baseline, so history must not hard-stop this run.
+  api.threads.set("stale", {
+    id: "stale", status: "open", turnState: "idle",
+    createdAt: new Date().toISOString(),
+    messages: [{ role: "assistant", parts: [{ kind: "error", error: "prompt_policy_refused: previous turn" }] }],
+  });
+  writeFileSync(join(stateDir, "bridge-state.json"), JSON.stringify({ scopes: { "scope-stale": { _default: { id: "stale", created: Date.now() } } } }));
+  const r = expectBridgeOk(await runBridge({
+    url: api.url, stateDir, cwd, resume: "stale",
+    env: { FREEBUFF_DESKTOP_SCOPE: "scope-stale" },
+  }));
+  expect(r.code).toBe(0);
+  expect(r.stderr).not.toContain("HARD STOP");
+  expect(api.queueBodies.length).toBe(1);
+  expect(api.queueBodies[0].text).toContain("do the task");
+});
+
 test("M-563: idle end stops the session (stop + queue/pause)", async () => {
   const api = await fixtureServer({ pollScript: () => "idle", threadFields: { pendingWorkCount: 0 } });
   const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-idlestop-"));
