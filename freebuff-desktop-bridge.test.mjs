@@ -18,10 +18,11 @@ afterEach(() => {
   for (const dir of scratchDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, threadFields = {}, pollScript = null, echoUserText = false } = {}) {
+function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, threadFields = {}, pollScript = null, echoUserText = false, slotTaken = false } = {}) {
   const requests = [];
   const threads = new Map();
   const queueBodies = [];
+  const takeSlotCalls = [];
   let sequence = 0;
   let getCount = 0;
   const server = createServer(async (req, res) => {
@@ -72,6 +73,11 @@ function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, thread
     if (req.method === "POST" && queueMatch) {
       const thread = threads.get(decodeURIComponent(queueMatch[1]));
       const message = JSON.parse(body);
+      // Slot-taken simulation: first enqueue fails with slot-taken.
+      if (slotTaken && !thread._slotTakenHandled) {
+        thread._slotTakenHandled = true;
+        return json({ error: "slot-taken: session slot unavailable" }, 409);
+      }
       queueBodies.push(message);
       thread.messages = echoUserText
         ? [{ role: "user", parts: [{ kind: "text", text: message.text }] },
@@ -79,6 +85,12 @@ function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, thread
         : [{ role: "assistant", parts: [{ kind: "text", text: "done" }] }];
       thread.lastPrompt = message.text;
       return json({ id: `item-${queueBodies.length}` });
+    }
+    const takeSlotMatch = url.pathname.match(/^\/api\/thread\/([^/]+)\/freebuff\/take-slot$/);
+    if (req.method === "POST" && takeSlotMatch) {
+      const id = decodeURIComponent(takeSlotMatch[1]);
+      takeSlotCalls.push(id);
+      return json({ ok: true });
     }
     const messageMatch = url.pathname.match(/^\/api\/thread\/([^/]+)\/message$/);
     if (req.method === "POST" && messageMatch) {
@@ -92,7 +104,7 @@ function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, thread
   });
   servers.push(server);
   return new Promise((resolveListen) => server.listen(0, "127.0.0.1", () => {
-    resolveListen({ requests, threads, queueBodies, url: `http://127.0.0.1:${server.address().port}` });
+    resolveListen({ requests, threads, queueBodies, takeSlotCalls, url: `http://127.0.0.1:${server.address().port}` });
   }));
 }
 
@@ -516,4 +528,47 @@ test("M-1197: state save merges concurrent writes, prunes stale buckets, drop le
   expect(saved.thread_id).toBeUndefined();
   expect(saved.threads).toBeUndefined();
   expect(readdirSync(stateDir).filter((name) => name.includes(".tmp"))).toEqual([]);
+});
+
+test("M-1197: slot-taken with idle holder takes the slot then succeeds", async () => {
+  const api = await fixtureServer({ slotTaken: true });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-idle-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+
+  const r = expectBridgeOk(await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "scope-slot", FREEBUFF_IDLE_SECS: "1", FREEBUFF_DESKTOP_RESEND_MIN_MS: "10", FREEBUFF_DESKTOP_RESEND_MAX_MS: "10" } }));
+  expect(r.code).toBe(0);
+  // take-slot was called
+  expect(api.takeSlotCalls.length).toBe(1);
+  // enqueue succeeded after take-slot (3 queue bodies: starter, brief, prompt)
+  expect(api.queueBodies.length).toBe(3);
+});
+
+test("M-1197: slot-taken with running holder does NOT take the slot and fails", async () => {
+  const api = await fixtureServer({ slotTaken: true });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-slot-running-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  // Pre-seed state with a running holder thread in another scope.
+  const bridgeState = join(stateDir, "bridge-state.json");
+  // Create holder thread first via the server
+  const holderRes = await (await fetch(api.url + "/api/threads", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
+  const holderId = holderRes.id;
+  // Make it running
+  api.threads.get(holderId).turnState = "running";
+  writeFileSync(bridgeState, JSON.stringify({
+    scopes: { "holder-scope": { _default: { id: holderId, created: Date.now() } } }
+  }));
+  // Run bridge with a different scope
+  const r = await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "test-scope", FREEBUFF_IDLE_SECS: "1", FREEBUFF_DESKTOP_RESEND_MIN_MS: "10", FREEBUFF_DESKTOP_RESEND_MAX_MS: "10" } });
+  // take-slot should NOT have been called
+  expect(api.takeSlotCalls.length).toBe(0);
+  // Bridge should fail (non-zero exit) since slot couldn't be taken
+  expect(r.code).not.toBe(0);
 });

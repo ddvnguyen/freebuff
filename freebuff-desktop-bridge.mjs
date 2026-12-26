@@ -55,6 +55,11 @@ function parseArgs(argv) {
 const ARGS = parseArgs(process.argv.slice(2));
 const STDIN_PROMPT = process.argv.includes("--input-format") || !process.stdin.isTTY;
 const THREAD_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+// Owner decision (M-956/M-1197): a rejected prompt is re-sent up to 5 times,
+// 10-20s apart, before the run fails over to the next tier.
+const MAX_RESENDS = Number(process.env.FREEBUFF_DESKTOP_MAX_RESENDS ?? 5);
+const RESEND_MIN_MS = Number(process.env.FREEBUFF_DESKTOP_RESEND_MIN_MS ?? 10_000);
+const RESEND_MAX_MS = Number(process.env.FREEBUFF_DESKTOP_RESEND_MAX_MS ?? 20_000);
 // The one entry the bridge used to advertise; also what "no --model" means.
 const DEFAULT_MODEL_ID = "freebuff-desktop";
 const MODEL = ARGS.model && ARGS.model !== DEFAULT_MODEL_ID ? ARGS.model : "";
@@ -282,7 +287,13 @@ let prompt = rawPrompt.trim() + "\n" + RUNTIME_OVERRIDE;
 
 async function api(path, opts = {}) {
   const r = await fetch(FB_URL + path, { ...opts, headers: { "content-type": "application/json", ...(opts.headers||{}), ...LAUNCH_HEADERS } });
-  if (!r.ok) throw new Error(`${opts.method||"GET"} ${path} -> ${r.status}`);
+  if (!r.ok) {
+    let detail = "";
+    try { detail = (await r.text()).slice(0, 400); } catch {}
+    const err = new Error(`${opts.method||"GET"} ${path} -> ${r.status}${detail ? ` ${detail}` : ""}`);
+    err.status = r.status;
+    throw err;
+  }
   return r.json();
 }
 
@@ -323,6 +334,47 @@ async function adopt(id) {
   } catch {}
   return null;
 }
+// M-1197 follow-up: when the Freebuff slot is held by an idle thread (another
+// card's, or our own previous one), take it here ("Use it here") instead of
+// failing the run — but only when no other Desktop thread is currently running,
+// so a takeover can never cut a live run. Returns true if the slot was taken.
+function isSlotTakenError(err) {
+  const low = String(err || "").toLowerCase();
+  return /slot-taken|in use in another tab|session slot unavailable/.test(low);
+}
+function collectOtherThreadIds() {
+  const out = new Set();
+  const scopes = (state && state.scopes && typeof state.scopes === "object") ? state.scopes : {};
+  for (const buckets of Object.values(scopes)) {
+    if (!buckets || typeof buckets !== "object") continue;
+    for (const raw of Object.values(buckets)) {
+      const e = threadEntry(raw);
+      if (e && e.id && e.id !== tid) out.add(e.id);
+    }
+  }
+  return [...out];
+}
+async function otherThreadsRunning() {
+  for (const id of collectOtherThreadIds()) {
+    try {
+      const r = await api(`/api/thread/${id}`);
+      if (r && r.thread && r.thread.turnState === "running") return true;
+    } catch {}
+  }
+  return false;
+}
+async function takeSlotIfSafe() {
+  if (await otherThreadsRunning()) return false;
+  try {
+    await api(`/api/thread/${tid}/freebuff/take-slot`, { method: "POST", body: "{}" });
+    console.error(`freebuff took the slot for ${tid}`);
+    return true;
+  } catch (e) {
+    console.error(`freebuff take-slot failed: ${e && e.message ? e.message : e}`);
+    return false;
+  }
+}
+
 let tinfo = null;
 let tid = null;
 let createdThread = false;
@@ -410,11 +462,31 @@ async function hardStopRefusal(reason) {
 // M-563: mission queue. Enqueueing the real task as a Mission lets the desktop
 // auto-run turns to completion; the bridge then polls for idle, not one turn.
 const MISSION_EFFORT = Math.min(5, Math.max(1, Number(process.env.FREEBUFF_MISSION_EFFORT) || 3));
-async function enqueue(text, mission) {
+async function enqueueOnce(text, mission) {
   const body = { text, ...(mission ? { mission: { prompt: text, effort: MISSION_EFFORT } } : {}) };
   const r = await api(`/api/thread/${tid}/queue`, { method: "POST", body: JSON.stringify(body) });
   if (textOf(r?.error).includes(REFUSAL)) await hardStopRefusal("queue-response");
   return r;
+}
+async function enqueue(text, mission) {
+  for (let n = 0; n <= MAX_RESENDS; n++) {
+    try {
+      return await enqueueOnce(text, mission);
+    } catch (e) {
+      const err = e && e.message ? e.message : String(e);
+      if (isSlotTakenError(err) && n < MAX_RESENDS) {
+        const taken = await takeSlotIfSafe();
+        if (taken) {
+          console.error(`freebuff slot taken; retrying enqueue ${n + 1}/${MAX_RESENDS}`);
+          const wait = Math.round(RESEND_MIN_MS + Math.random() * Math.max(0, RESEND_MAX_MS - RESEND_MIN_MS));
+          await sleep(wait);
+          continue;
+        }
+      }
+      throw e;
+    }
+  }
+  throw new Error("freebuff enqueue exhausted retries");
 }
 async function checkRefusalSync(obj, where) {
   // Sync contexts (resumed-thread baseline): engine fields only. The queued
@@ -592,6 +664,18 @@ for (let i = 0; i < MAX_POLLS; i++) {
   // spinning until the 30-minute backstop.
   if (t.turnState !== "running" && queued > 0 && t.attentionReason &&
       t.attentionReason !== "refused") {
+    // M-1197: slot-taken means another thread holds the purchased slot. Take it
+    // (only when no other Desktop thread is running) then keep polling; the
+    // queued work will run on this thread once the slot is ours.
+    if (isSlotTakenError(t.attentionReason) || isSlotTakenError(t.missionStatus?.note || "")) {
+      const taken = await takeSlotIfSafe();
+      if (taken) {
+        console.error(`freebuff slot taken (attention); resumed polling for ${tid}`);
+        idleMs = 0;
+        await sleep(POLL_MS);
+        continue;
+      }
+    }
     finalText = `attention: ${t.attentionReason}` +
       (t.missionStatus?.note ? ` — ${t.missionStatus.note}` : "");
     streamedAnything = true;
