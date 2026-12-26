@@ -82,9 +82,8 @@ function fixtureServer({ launchIDs, onRequest = () => {}, refusal = null, thread
     if (req.method === "POST" && queueMatch) {
       const thread = threads.get(decodeURIComponent(queueMatch[1]));
       const message = JSON.parse(body);
-      // Slot-taken simulation: first enqueue fails with slot-taken.
-      if (slotTaken && !thread._slotTakenHandled) {
-        thread._slotTakenHandled = true;
+      // Slot-taken simulation: enqueue fails with slot-taken until take-slot is called.
+      if (slotTaken && !takeSlotCalls.includes(thread.id)) {
         return json({ error: "slot-taken: session slot unavailable" }, 409);
       }
       queueBodies.push(message);
