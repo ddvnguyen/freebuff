@@ -426,6 +426,20 @@ if (SCOPE_PERSIST) {
   // Also prunes stale buckets and merges what concurrent runs wrote.
   saveState();
 }
+let baseTotal = 0;
+let baseThread = null;
+// Baseline captured BEFORE any enqueue: baseTotal must be the thread's message
+// count before this run's starter/brief/mission are queued, so a refusal that
+// happens during this run's own starter turn is not skipped by slice(baseTotal)
+// (0 for a freshly created thread). baseThread records the pre-run refusal
+// state so a stale thread-level refusal cannot hard-stop a reused thread.
+if (!createdThread) {
+  try {
+    const early = await api(`/api/thread/${tid}`);
+    baseTotal = (early.messages || []).length;
+    baseThread = early.thread || null;
+  } catch {}
+}
 // M-563: refusal is a hard stop, not a retry. The engine reports it in its
 // own fields — thread.lastTurnOutcome, attention/receipt outcome codes, or
 // assistant/system error parts. User-role content is NEVER scanned: the
@@ -452,12 +466,12 @@ function refusalInParts(parts) {
 // thread when the bridge first read it are stale history: a reused thread
 // keeps its earlier turns' parts, and scanning them would hard-stop the
 // next run on a refusal the current turn never made. baseTotal is that
-// baseline count; turnEnded gates the thread-level check, so a previous
-// turn's stale lastTurnOutcome cannot stop a resumed run mid-poll (the
-// final read, once the turn has ended, still sees it).
-let baseTotal = 0;
-function isRefusalSnapshot(r, turnEnded = true) {
-  if (turnEnded && isRefusalThread(r?.thread)) return true;
+// baseline count; thread-level refusal is handled at call sites with baseline
+// policy so a previous turn's stale lastTurnOutcome cannot stop a resumed run.
+function isRefusalSnapshot(r) {
+  // Message-level scan only. Thread-level refusal is handled at call sites with
+  // the appropriate baseline policy (pre-check always; mid-poll/final-read only
+  // when changed from baseline).
   for (const m of (r?.messages || []).slice(baseTotal)) {
     if (m?.role === "user") continue;
     if (refusalInParts(m?.parts)) return true;
@@ -473,6 +487,9 @@ async function stopSession(reason) {
 }
 async function hardStopRefusal(reason) {
   await stopSession(`refusal:${reason}`);
+  // Drop the refused thread from state so the next run starts fresh. Only drop
+  // when the merged entry still points at this thread (concurrent-safe).
+  if (SCOPE_PERSIST) saveState({ scope: SCOPE, model: MODEL_KEY, id: tid });
   console.error(`HARD STOP: ${REFUSAL} (${reason}). No resend, no reword, no retry. Reroute the card to another live runtime.`);
   emit({ type: "result", result: REFUSAL, is_error: true, session_id: tid });
   process.exit(3);
@@ -508,8 +525,10 @@ async function enqueue(text, mission) {
 }
 async function checkRefusalSync(obj, where) {
   // Sync contexts (resumed-thread baseline): engine fields only. The queued
-  // task text is user-role content — never scanned.
-  if (isRefusalThread(obj)) await hardStopRefusal(where);
+  // task text is user-role content — never scanned. Thread-level refusal only
+  // counts when it differs from the baseline captured before this run.
+  const thread = (obj && typeof obj === "object" && "thread" in obj) ? obj.thread : obj;
+  if (isRefusalThread(thread) && !isRefusalThread(baseThread)) await hardStopRefusal(where);
   else if (obj && typeof obj === "object" && "messages" in obj && isRefusalSnapshot(obj)) await hardStopRefusal(where);
 }
 if (createdThread) {
@@ -530,7 +549,7 @@ if (createdThread) {
   const brief = "Context before I give the task: this is a Multica-driven session in this repo. Goal: the task I am about to queue. Read any earlier thread context sparingly — this thread was just created, so there is none.";
   await enqueue(brief, false);
   await enqueue(prompt, true);
-} else if (isRefusalThread(tinfo)) {
+} else if (isRefusalThread(tinfo) && !isRefusalThread(baseThread)) {
   await hardStopRefusal("adopted-thread");
 }
 async function threadState() { const r = await api(`/api/thread/${tid}`); return r.thread; }
@@ -582,8 +601,9 @@ let seenParts = [];
 let baseSnapshot = null;
  try {
   baseSnapshot = await api(`/api/thread/${tid}`);
-  baseTotal = (baseSnapshot.messages || []).length;
-  if (isRefusalSnapshot(baseSnapshot)) await hardStopRefusal("resumed-thread");
+  // baseTotal/baseThread were captured before enqueue; do not overwrite them
+  // here, or this run's own refusal would be skipped.
+  if (isRefusalThread(baseSnapshot?.thread) || isRefusalSnapshot(baseSnapshot)) await hardStopRefusal("resumed-thread");
   const baseMsgs = baseSnapshot.messages || [];
    seenCount = baseMsgs.filter((m) => m.role === "assistant").length;
    seenParts = ((assistantOf(baseMsgs) || {}).parts || []).map((p) => ({ kind: p.kind, len: partLen(p) }));
@@ -674,7 +694,7 @@ for (let i = 0; i < MAX_POLLS; i++) {
     await sleep(POLL_MS);
     continue;
   }
-  if (isRefusalSnapshot(r, false)) await hardStopRefusal("poll");
+  if ((isRefusalThread(r?.thread) && !isRefusalThread(baseThread)) || isRefusalSnapshot(r)) await hardStopRefusal("poll");
   pump(r.messages || []);
   const t = r.thread || {};
   const queued = Number(t.pendingWorkCount) || 0;
@@ -717,7 +737,7 @@ for (let i = 0; i < MAX_POLLS; i++) {
 // Final read: the slice produced between the last poll and the turn going idle.
 try {
   const r = await api(`/api/thread/${tid}`);
-  if (isRefusalSnapshot(r)) await hardStopRefusal("final-read");
+  if ((isRefusalThread(r?.thread) && !isRefusalThread(baseThread)) || isRefusalSnapshot(r)) await hardStopRefusal("final-read");
   pump(r.messages || [], true);
 } catch {}
 
@@ -746,7 +766,7 @@ emit({ type: "result", result: finalText, is_error: false, session_id: tid, num_
 
 process.exit(0);
 
-function saveState(){
+function saveState(drop = null){
   // Several runs share this state dir: re-read and merge just before writing,
   // keeping the newer entry per (scope, model), then prune expired buckets. The
   // temp file is pid-suffixed so concurrent savers never race on one scratch
@@ -769,6 +789,10 @@ function saveState(){
   };
   merge(disk.scopes);
   merge(state.scopes);
+  if (drop && merged[drop.scope]?.[drop.model]?.id === drop.id) {
+    delete merged[drop.scope][drop.model];
+    if (!Object.keys(merged[drop.scope]).length) delete merged[drop.scope];
+  }
   const next = { scopes: pruneScopes(merged) };
   const tmp = `${STATE}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(next));

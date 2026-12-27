@@ -666,3 +666,55 @@ test("M-1197: slot-taken with all threads idle in the replay takes the slot", as
   expect(api.requests.some((request) => request.path === "/api/events")).toBe(true);
   expect(api.queueBodies.length).toBe(3);
 });
+// Append to freebuff-desktop-bridge.test.mjs. Fails on ba239306f, passes on main 6b869e1c.
+test("M-1205: refusal during the starter turn of a new thread is a hard stop", async () => {
+  const api = await fixtureServer({ pollScript: (n, t) => {
+    if (n === 0) t.messages = [{ role: "assistant", parts: [{ kind: "error", error: "prompt_policy_refused" }] }];
+    return n < 3 ? "running" : "idle";
+  } });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-starter-refusal-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "state"), cwd = join(dir, "task");
+  mkdirSync(stateDir); mkdirSync(cwd);
+  const r = await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "scope-starter" } });
+  expect(r.code).toBe(3);
+});
+
+test("M-1205: refusal detected while turn is still running stops the turn", async () => {
+  const api = await fixtureServer({ pollScript: (n, t) => {
+    if (n === 0) { t.lastTurnOutcome = "prompt_policy_refused"; t.turnState = "running"; }
+    return n === 0 ? "running" : "idle";
+  } });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-running-refusal-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const r = await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "scope-running", FREEBUFF_IDLE_SECS: "60" } });
+  expect(r.code).not.toBe(0);
+  expect(r.stderr).toContain("HARD STOP");
+  const thread = api.threads.get("new-1");
+  expect(thread.stopped).toBe(true);
+  const saved = JSON.parse(readFileSync(join(stateDir, "bridge-state.json"), "utf8"));
+  expect(saved.scopes?.["scope-running"]).toBeUndefined();
+});
+
+test("M-1205: refused thread drop survives save and next run starts fresh", async () => {
+  const api = await fixtureServer({ refusal: "poll" });
+  const dir = mkdtempSync(join(scratchRoot, "freebuff-bridge-drop-"));
+  scratchDirs.push(dir);
+  const stateDir = join(dir, "account-state");
+  const cwd = join(dir, "task");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  api.threads.set("refused", { id: "refused", status: "open", turnState: "idle", createdAt: new Date().toISOString(), messages: [] });
+  writeFileSync(join(stateDir, "bridge-state.json"), JSON.stringify({ scopes: { "scope-drop": { _default: { id: "refused", created: Date.now() } } } }));
+  const first = await runBridge({ url: api.url, stateDir, cwd, resume: "refused", env: { FREEBUFF_DESKTOP_SCOPE: "scope-drop", FREEBUFF_IDLE_SECS: "1" } });
+  expect(first.code).not.toBe(0);
+  expect(first.stdout).toContain('"session_id":"refused"');
+  const savedAfter = JSON.parse(readFileSync(join(stateDir, "bridge-state.json"), "utf8"));
+  expect(savedAfter.scopes?.["scope-drop"]).toBeUndefined();
+  const second = await runBridge({ url: api.url, stateDir, cwd, env: { FREEBUFF_DESKTOP_SCOPE: "scope-drop", FREEBUFF_IDLE_SECS: "1" } });
+  expect(second.stdout).toContain('"session_id":"new-');
+});
